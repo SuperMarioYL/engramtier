@@ -244,3 +244,87 @@ func TestSparseStillFalsifiesDenseTables(t *testing.T) {
 		t.Fatal("Sparse true for a uniform 19-key table, want false")
 	}
 }
+
+// TestWorkingSetCoverageRoundsUp pins the coverage target to ceil so a set
+// labelled "@95% coverage" never covers less than 95%: 0.95 of 10 lookups is
+// 9.5, which must select the prefix reaching 10 lookups rather than stopping
+// at 9 (90%).
+func TestWorkingSetCoverageRoundsUp(t *testing.T) {
+	// 10 lookups: counts 6,3,1. The first two keys cover 9/10 = 90%;
+	// 95% needs all three keys.
+	h := HeatMap{
+		Keys:         makeKeys(3),
+		Counts:       []uint64{6, 3, 1},
+		TotalLookups: 10,
+	}
+	kc, frac, bytes := h.WorkingSet(0.95, 16)
+	if kc != 3 || frac != 1.0 || bytes != 48 {
+		t.Fatalf("WorkingSet(0.95) = %d keys, frac %f, %f bytes; want 3 keys, 1.0, 48", kc, frac, bytes)
+	}
+	// Control: 90% is an exact boundary and still selects the two keys.
+	kc, _, bytes = h.WorkingSet(0.90, 16)
+	if kc != 2 || bytes != 32 {
+		t.Fatalf("WorkingSet(0.90) = %d keys, %f bytes; want 2 keys, 32", kc, bytes)
+	}
+
+	// 9/10 = 90% from the hottest key alone; 95% needs both keys.
+	h = HeatMap{
+		Keys:         makeKeys(2),
+		Counts:       []uint64{9, 1},
+		TotalLookups: 10,
+	}
+	if kc, _, bytes = h.WorkingSet(0.95, 16); kc != 2 || bytes != 32 {
+		t.Fatalf("WorkingSet(0.95) on 9+1 = %d keys, %f bytes; want 2 keys, 32", kc, bytes)
+	}
+	if kc, _, bytes = h.WorkingSet(0.90, 16); kc != 1 || bytes != 16 {
+		t.Fatalf("WorkingSet(0.90) on 9+1 = %d keys, %f bytes; want 1 key, 16", kc, bytes)
+	}
+
+	// 0.58*100 is 57.99999999999999 in float64; the prefix must still reach
+	// 58 lookups, not 57.
+	h = HeatMap{
+		Keys:         makeKeys(2),
+		Counts:       []uint64{57, 43},
+		TotalLookups: 100,
+	}
+	if kc, _, _ = h.WorkingSet(0.58, 8); kc != 2 {
+		t.Fatalf("WorkingSet(0.58) on 57+43 = %d keys, want 2 (target 58, not 57)", kc)
+	}
+}
+
+// TestHotSetCoverageRoundsUp checks HotSet selects the same ceil-rounded
+// prefix WorkingSet reports, so the cold-tier runtime and the report agree.
+func TestHotSetCoverageRoundsUp(t *testing.T) {
+	h := HeatMap{
+		Keys:         makeKeys(3),
+		Counts:       []uint64{6, 3, 1},
+		TotalLookups: 10,
+	}
+	if got := h.HotSet(0.95); len(got) != 3 {
+		t.Fatalf("HotSet(0.95) = %d keys, want 3", len(got))
+	}
+	if got := h.HotSet(0.90); len(got) != 2 {
+		t.Fatalf("HotSet(0.90) = %d keys, want 2", len(got))
+	}
+
+	h = HeatMap{
+		Keys:         makeKeys(2),
+		Counts:       []uint64{9, 1},
+		TotalLookups: 10,
+	}
+	if got := h.HotSet(0.95); len(got) != 2 {
+		t.Fatalf("HotSet(0.95) on 9+1 = %d keys, want 2", len(got))
+	}
+	if got := h.HotSet(0.90); len(got) != 1 {
+		t.Fatalf("HotSet(0.90) on 9+1 = %d keys, want 1", len(got))
+	}
+
+	h = HeatMap{
+		Keys:         makeKeys(2),
+		Counts:       []uint64{57, 43},
+		TotalLookups: 100,
+	}
+	if got := h.HotSet(0.58); len(got) != 2 {
+		t.Fatalf("HotSet(0.58) on 57+43 = %d keys, want 2 (target 58, not 57)", len(got))
+	}
+}

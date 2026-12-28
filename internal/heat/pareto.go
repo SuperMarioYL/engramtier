@@ -47,9 +47,9 @@ func (h HeatMap) Sort() Sorted {
 // CumLookups / TotalLookups. The curve is the sequence of Coverage points for
 // every prefix — the report prints a sampled version of it.
 type Coverage struct {
-	HotKeys       int
-	CumLookups    uint64
-	KeyFraction   float64
+	HotKeys        int
+	CumLookups     uint64
+	KeyFraction    float64
 	LookupFraction float64
 }
 
@@ -101,6 +101,19 @@ func (s Sorted) SampleCurve(thresholds []float64) []Coverage {
 	return out
 }
 
+// requiredLookups returns how many cumulative lookups a key prefix must reach
+// to cover coverage of total. It rounds up — so a set labelled "@N%" never
+// covers less than N% — with a small epsilon tolerance for binary
+// floating-point boundaries (0.58*100 evaluates to 57.99999999999999), and
+// clamps to total. WorkingSet and HotSet share this definition.
+func requiredLookups(coverage float64, total uint64) uint64 {
+	target := uint64(math.Ceil(coverage*float64(total) - 1e-9))
+	if target > total {
+		target = total
+	}
+	return target
+}
+
 // WorkingSet returns the smallest set of hottest keys whose cumulative lookups
 // reach coverage of all lookups. keyFraction is that set's size divided by the
 // number of distinct keys touched; byteSize is keyCount * entryBytes (the RAM
@@ -120,7 +133,7 @@ func (h HeatMap) WorkingSet(coverage, entryBytes float64) (keyCount int, keyFrac
 	if len(s.Counts) == 0 || s.TotalLookups == 0 {
 		return 0, 0, 0
 	}
-	target := uint64(coverage * float64(s.TotalLookups))
+	target := requiredLookups(coverage, s.TotalLookups)
 	var cum uint64
 	for i, c := range s.Counts {
 		cum += c
@@ -149,7 +162,7 @@ func (h HeatMap) HotSet(coverage float64) []NGramKey {
 	if len(s.Counts) == 0 || s.TotalLookups == 0 {
 		return nil
 	}
-	target := uint64(coverage * float64(s.TotalLookups))
+	target := requiredLookups(coverage, s.TotalLookups)
 	var cum uint64
 	for i, c := range s.Counts {
 		cum += c
