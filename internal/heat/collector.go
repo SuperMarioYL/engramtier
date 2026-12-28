@@ -31,7 +31,7 @@ const MaxNGramLen = 3
 // the unit of access heat: each lookup during inference resolves to exactly
 // one NGramKey, and the heat map counts how often each key is touched.
 type NGramKey struct {
-	N   uint8    // 2 or 3 — the number of tokens that form this key
+	N   uint8 // 2 or 3 — the number of tokens that form this key
 	Tok [MaxNGramLen]uint32
 }
 
@@ -84,7 +84,7 @@ const HeatLogHeader = "# engram-tier heat-log v1"
 // logic testable in pure Go and a single source of truth for "what is hot".
 type Collector struct {
 	counts map[NGramKey]uint64
-	total uint64
+	total  uint64
 }
 
 // NewCollector returns a Collector ready to ingest lookups.
@@ -160,6 +160,7 @@ func (c *Collector) LoadLog(path string) error {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	headerSeen := false
+	lookupsSeen := false
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -171,6 +172,13 @@ func (c *Collector) LoadLog(path string) error {
 					return fmt.Errorf("heat: unrecognized log header %q (want %q)", line, HeatLogHeader)
 				}
 				headerSeen = true
+				continue
+			}
+			// A second format header after lookup lines means another process
+			// appended to this log: silently merging the two runs would report
+			// combined totals as if they were one session's workload.
+			if line == HeatLogHeader && lookupsSeen {
+				return fmt.Errorf("heat: log contains a second %q header after lookups — another run appended to this log; use a fresh path per session", HeatLogHeader)
 			}
 			continue
 		}
@@ -179,6 +187,7 @@ func (c *Collector) LoadLog(path string) error {
 			return err
 		}
 		c.Record(k)
+		lookupsSeen = true
 	}
 	if err := sc.Err(); err != nil {
 		return err

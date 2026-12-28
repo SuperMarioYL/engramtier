@@ -78,6 +78,39 @@ func TestBuildDenseReport(t *testing.T) {
 	}
 }
 
+// TestWriteSummaryIncludesColdGeometry pins the summary's cold-region geometry:
+// serve maps the reported cold tier (cold_entries x entry_bytes), so the
+// machine-readable block must carry both the stride and the entry count.
+func TestWriteSummaryIncludesColdGeometry(t *testing.T) {
+	counts := []uint64{6, 3, 1}
+	keys, total := mkKeys(3, counts)
+	h := heat.HeatMap{Keys: keys, Counts: counts, TotalLookups: total}
+	rep := Build(h, Spec{TableBytes: 64 * 1024, EntryBytes: 16, Coverage: 0.9})
+	if rep.Summary.EntryBytes != 16 {
+		t.Fatalf("Summary.EntryBytes = %v, want 16", rep.Summary.EntryBytes)
+	}
+	if rep.Summary.ColdBytes != 65504 {
+		t.Fatalf("Summary.ColdBytes = %v, want 65504", rep.Summary.ColdBytes)
+	}
+	if rep.Summary.ColdEntries != 4094 {
+		t.Fatalf("Summary.ColdEntries = %d, want 4094", rep.Summary.ColdEntries)
+	}
+	path := t.TempDir() + "/profile.report"
+	if err := Write(path, rep); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	s := string(data)
+	for _, want := range []string{"entry_bytes=16", "cold_entries=4094", "cold_bytes=65504"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("report summary missing %q:\n%s", want, s)
+		}
+	}
+}
+
 // TestWriteRoundTrips writes a report to a temp file and confirms the summary
 // block is present (the serve command reads it back as key=value lines).
 func TestWriteRoundTrips(t *testing.T) {

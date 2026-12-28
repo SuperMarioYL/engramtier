@@ -87,6 +87,54 @@ func TestLoadLogHeader(t *testing.T) {
 // writeLines is a tiny helper for headerless log fixtures.
 func writeLines(path, s string) error { return os.WriteFile(path, []byte(s), 0o644) }
 
+// TestLoadLogRejectsSecondHeaderAfterLookups guards the append-mode merge:
+// two real-session runs writing to one heat log each emit a format header, so
+// a second header after lookup lines means the log carries more than one
+// session's lookups. That must fail loudly rather than silently combining the
+// totals; a single header (with any trailing non-header comments) still loads.
+func TestLoadLogRejectsSecondHeaderAfterLookups(t *testing.T) {
+	dir := t.TempDir()
+
+	merged := dir + "/merged.log"
+	if err := writeLines(merged, HeatLogHeader+"\n1:2\n"+HeatLogHeader+"\n2:3\n"); err != nil {
+		t.Fatal(err)
+	}
+	c := NewCollector()
+	err := c.LoadLog(merged)
+	if err == nil {
+		t.Fatal("LoadLog accepted a second format header after lookup lines")
+	}
+	if !strings.Contains(err.Error(), "second") {
+		t.Fatalf("error = %v, want it to name the second header", err)
+	}
+
+	single := dir + "/single.log"
+	if err := writeLines(single, HeatLogHeader+"\n1:2\n2:3\n# trailing note\n"); err != nil {
+		t.Fatal(err)
+	}
+	c = NewCollector()
+	if err := c.LoadLog(single); err != nil {
+		t.Fatalf("LoadLog rejected a single-header log with a trailing comment: %v", err)
+	}
+	if c.Total() != 2 {
+		t.Fatalf("Total = %d, want 2", c.Total())
+	}
+
+	// Two headers before any lookup (a fresh header-only file followed by a
+	// probe writing its own header) are still valid.
+	leading := dir + "/leading.log"
+	if err := writeLines(leading, HeatLogHeader+"\n"+HeatLogHeader+"\n1:2\n"); err != nil {
+		t.Fatal(err)
+	}
+	c = NewCollector()
+	if err := c.LoadLog(leading); err != nil {
+		t.Fatalf("LoadLog rejected two consecutive leading headers: %v", err)
+	}
+	if c.Total() != 1 {
+		t.Fatalf("Total = %d, want 1", c.Total())
+	}
+}
+
 // TestSortDescending checks Sort reorders by descending count, ties stable.
 func TestSortDescending(t *testing.T) {
 	h := HeatMap{

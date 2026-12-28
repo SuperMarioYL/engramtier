@@ -2,7 +2,9 @@ package cli
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -519,4 +521,525 @@ func TestServePreviewRendersSubGiBSizes(t *testing.T) {
 	if strings.Contains(got, "0.0 GiB") {
 		t.Fatalf("sub-GiB sizes rendered as 0.0 GiB:\n%s", got)
 	}
+}
+
+// TestSimulateDoesNotOverwriteDefaultRecordedLog guards the shared default
+// heat-log path: the probe writes engram-tier.heat.log and --simulate also
+// targets it, so a recording at that path used to be truncated into 5000
+// synthetic lookups with exit 0 and empty stderr. --simulate may only replace
+// a file it created (marked with simulatedLogMarker).
+func TestSimulateDoesNotOverwriteDefaultRecordedLog(t *testing.T) {
+	const recorded = heat.HeatLogHeader + "\n17:42:99\n17:42:98\n17:42:99\n"
+
+	for _, name := range []string{"profile", "bench"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+			if err := os.WriteFile(defaultHeatLogPath, []byte(recorded), 0o644); err != nil {
+				t.Fatalf("write recorded log: %v", err)
+			}
+			root := NewRoot()
+			var out strings.Builder
+			root.SetOut(&out)
+			root.SetErr(&strings.Builder{})
+			args := []string{name, "--simulate", "--table-bytes", "64KiB", "--entry-bytes", "16"}
+			if name == "profile" {
+				args = append(args, "--coverage", "0.9")
+			}
+			root.SetArgs(args)
+			if err := root.Execute(); err == nil {
+				t.Fatalf("%s --simulate overwrote the recorded default log (want a refusal)", name)
+			}
+			if strings.Contains(out.String(), "EngramTier access-heat report") || strings.Contains(out.String(), "hot RAM") {
+				t.Fatalf("%s --simulate printed output for a refused run:\n%s", name, out.String())
+			}
+			got, err := os.ReadFile(defaultHeatLogPath)
+			if err != nil {
+				t.Fatalf("read recorded log back: %v", err)
+			}
+			if string(got) != recorded {
+				t.Fatalf("%s changed the recorded default log: %q", name, string(got))
+			}
+		})
+	}
+
+	t.Run("repeated simulate", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Chdir(dir)
+		run := func(name string) error {
+			root := NewRoot()
+			var out strings.Builder
+			root.SetOut(&out)
+			root.SetErr(&strings.Builder{})
+			root.SetArgs([]string{name, "--simulate", "--simulate-distinct", "10", "--table-bytes", "64KiB", "--entry-bytes", "16"})
+			return root.Execute()
+		}
+		if err := run("profile"); err != nil {
+			t.Fatalf("profile --simulate in an empty dir: %v", err)
+		}
+		col := heat.NewCollector()
+		if err := col.LoadLog(defaultHeatLogPath); err != nil {
+			t.Fatalf("LoadLog simulated log: %v", err)
+		}
+		if col.Total() != 5000 {
+			t.Fatalf("simulated log has %d lookups, want 5000", col.Total())
+		}
+		// A second simulate and a following bench --simulate over the file just
+		// written must still succeed and replace only that simulated file.
+		if err := run("profile"); err != nil {
+			t.Fatalf("second profile --simulate over its own log: %v", err)
+		}
+		if err := run("bench"); err != nil {
+			t.Fatalf("bench --simulate over the simulated log: %v", err)
+		}
+		col = heat.NewCollector()
+		if err := col.LoadLog(defaultHeatLogPath); err != nil {
+			t.Fatalf("LoadLog simulated log after re-runs: %v", err)
+		}
+		if col.Total() != 5000 {
+			t.Fatalf("simulated log has %d lookups after re-runs, want 5000", col.Total())
+		}
+	})
+
+	t.Run("explicit heat-log still refused", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Chdir(dir)
+		const path = "recorded.log"
+		if err := os.WriteFile(path, []byte(recorded), 0o644); err != nil {
+			t.Fatalf("write recorded log: %v", err)
+		}
+		for _, name := range []string{"profile", "bench"} {
+			root := NewRoot()
+			var out strings.Builder
+			root.SetOut(&out)
+			root.SetErr(&strings.Builder{})
+			root.SetArgs([]string{name, "--simulate", "--heat-log", path})
+			err := root.Execute()
+			if err == nil {
+				t.Fatalf("%s --simulate --heat-log succeeded; want mutual-exclusion refusal", name)
+			}
+			if !strings.Contains(err.Error(), "--simulate") {
+				t.Fatalf("error = %v, want it to name --simulate", err)
+			}
+			got, _ := os.ReadFile(path)
+			if string(got) != recorded {
+				t.Fatalf("%s --simulate --heat-log changed %s", name, path)
+			}
+		}
+	})
+}
+
+// writeStubBinary writes an executable shell stub standing in for llama-cli.
+func writeStubBinary(t *testing.T, dir, body string) string {
+	t.Helper()
+	path := filepath.Join(dir, "stub-llama-cli.sh")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatalf("write stub binary: %v", err)
+	}
+	return path
+}
+
+// TestRealSessionStartsFromFreshHeatLog covers the stale-log merge: runInstrumented
+// used to leave an existing default heat log in place while the probe appended
+// to it, so a real session reported old + new lookups combined (and a no-op
+// binary reported only stale totals). Each session must start from a fresh log.
+func TestRealSessionStartsFromFreshHeatLog(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	model := filepath.Join(dir, "model.gguf")
+	prompt := filepath.Join(dir, "prompt.txt")
+	if err := os.WriteFile(model, []byte("model"), 0o644); err != nil {
+		t.Fatalf("write model: %v", err)
+	}
+	if err := os.WriteFile(prompt, []byte("prompt"), 0o644); err != nil {
+		t.Fatalf("write prompt: %v", err)
+	}
+
+	runProfile := func(t *testing.T, stub string) (string, error) {
+		t.Helper()
+		root := NewRoot()
+		var out strings.Builder
+		root.SetOut(&out)
+		root.SetErr(&strings.Builder{})
+		root.SetArgs([]string{"profile", "--llamacpp-bin", stub, "--model", model, "--prompt", prompt, "--tokens", "8"})
+		err := root.Execute()
+		return out.String(), err
+	}
+	stale := func(t *testing.T) {
+		t.Helper()
+		_ = os.Remove(defaultHeatLogPath) // a prior session leaves an unmarked log; reseed unconditionally
+		if err := writeSimulatedLog(defaultHeatLogPath, 50, 1.2); err != nil {
+			t.Fatalf("seed stale log: %v", err)
+		}
+	}
+
+	// Pre-existing 5000-lookup log plus a stub that appends the header and three
+	// keys must report exactly this session's 3 lookups.
+	stale(t)
+	stub := writeStubBinary(t, dir, "printf '# engram-tier heat-log v1\\n900001:1\\n900001:2\\n900001:1\\n' >> \"$ENGRAM_TIER_HEAT_LOG\"\n")
+	out, err := runProfile(t, stub)
+	if err != nil {
+		t.Fatalf("real-session profile over stale log: %v", err)
+	}
+	if !strings.Contains(out, "Total lookups:     3") || !strings.Contains(out, "Distinct keys hit: 2") {
+		t.Fatalf("real-session report did not reflect only this session's lookups:\n%s", out)
+	}
+
+	// Two consecutive real-session runs each report 3 lookups (not 3 then 6).
+	stale(t)
+	if _, err := runProfile(t, stub); err != nil {
+		t.Fatalf("first consecutive run: %v", err)
+	}
+	out2, err := runProfile(t, stub)
+	if err != nil {
+		t.Fatalf("second consecutive run: %v", err)
+	}
+	if !strings.Contains(out2, "Total lookups:     3") {
+		t.Fatalf("second consecutive run did not report 3 lookups:\n%s", out2)
+	}
+
+	// A binary that exits 0 without writing must fail loudly on the fresh
+	// header-only log instead of reporting stale totals.
+	stale(t)
+	noop := writeStubBinary(t, dir, "exit 0\n")
+	out3, err := runProfile(t, noop)
+	if err == nil {
+		t.Fatalf("real-session profile with a silent binary succeeded; want a loud \"no lookups\" error:\n%s", out3)
+	}
+	if !strings.Contains(err.Error(), "no lookups") {
+		t.Fatalf("error = %v, want it to mention \"no lookups\"", err)
+	}
+	if strings.Contains(out3, "EngramTier access-heat report") {
+		t.Fatalf("a failed real session still printed a report:\n%s", out3)
+	}
+}
+
+// TestPatchLlamaCppRebuildAfterMarker covers the retry path: a first
+// patch-llamacpp --rebuild writes the probe marker and then fails in the build
+// script; rerunning the identical command must not stop at "already applied"
+// but must run the build and produce the instrumented binary.
+func TestPatchLlamaCppRebuildAfterMarker(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		if _, err := exec.LookPath("patch"); err != nil {
+			t.Skip("neither git nor patch available")
+		}
+	}
+	dir := t.TempDir()
+	tree := filepath.Join(dir, "llama.cpp")
+	if err := os.MkdirAll(filepath.Join(tree, "common"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = exec.Command("git", "init", "-q", tree).Run()
+	fixture, err := os.ReadFile(filepath.Join(repoRoot(t), "internal", "probe", "testdata", "ngram-cache.cpp"))
+	if err != nil {
+		t.Fatalf("read vendored llama.cpp fixture: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tree, "common", "ngram-cache.cpp"), fixture, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	counter := filepath.Join(dir, "build-count")
+	script := filepath.Join(dir, "build.sh")
+	body := fmt.Sprintf(`#!/bin/sh
+set -eu
+n=$(cat %q 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > %q
+if [ "$n" -eq 1 ]; then
+  echo "simulated build failure" >&2
+  exit 1
+fi
+mkdir -p "$1/build-engram-tier/bin"
+: > "$1/build-engram-tier/bin/llama-speculative"
+echo "build ok"
+`, counter, counter)
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("write build script: %v", err)
+	}
+	bin := filepath.Join(tree, "build-engram-tier", "bin", "llama-speculative")
+
+	run := func(extra ...string) (string, error) {
+		root := NewRoot()
+		var out strings.Builder
+		root.SetOut(&out)
+		root.SetErr(&strings.Builder{})
+		root.SetArgs(append([]string{"patch-llamacpp", "--llamacpp", tree, "--build-script", script}, extra...))
+		err := root.Execute()
+		return out.String(), err
+	}
+	buildCount := func(t *testing.T) string {
+		t.Helper()
+		data, err := os.ReadFile(counter)
+		if err != nil {
+			t.Fatalf("read build counter: %v", err)
+		}
+		return strings.TrimSpace(string(data))
+	}
+
+	// Run 1: patch applies, marker is written, build fails.
+	if _, err := run("--rebuild"); err == nil || !strings.Contains(err.Error(), "rebuild failed") {
+		t.Fatalf("first --rebuild error = %v, want rebuild failure", err)
+	}
+	if _, err := os.Stat(bin); err == nil {
+		t.Fatal("instrumented binary exists after a failed build")
+	}
+
+	// Run 2: marker present, but --rebuild must still run the (now working) script.
+	out, err := run("--rebuild")
+	if err != nil {
+		t.Fatalf("second --rebuild after failed build: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "already applied") || !strings.Contains(out, "rebuilt") {
+		t.Fatalf("second --rebuild output missing already-applied/rebuilt markers:\n%s", out)
+	}
+	if _, err := os.Stat(bin); err != nil {
+		t.Fatalf("second --rebuild did not produce the instrumented binary: %v", err)
+	}
+	if got := buildCount(t); got != "2" {
+		t.Fatalf("build script invocations = %s, want 2", got)
+	}
+
+	// Without --rebuild, the marked tree is still an idempotent no-op.
+	out, err = run()
+	if err != nil {
+		t.Fatalf("patch-llamacpp on marked tree without --rebuild: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "nothing to do") {
+		t.Fatalf("no-rebuild output = %q, want the nothing-to-do message", out)
+	}
+	if got := buildCount(t); got != "2" {
+		t.Fatalf("no-rebuild run invoked the build script (count %s)", got)
+	}
+}
+
+// TestProfileRejectsOverlappingOutputPaths guards the recorded-log data loss:
+// --out/--csv truncated the heat log named by --heat-log (LoadLog opens it
+// read-only, the writers truncate their target) and --out/--csv aliasing each
+// other silently left only the CSV.
+func TestProfileRejectsOverlappingOutputPaths(t *testing.T) {
+	fixture := demoFixturePath(t)
+	recorded, err := os.ReadFile(fixture)
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile("rec.log", recorded, 0o644); err != nil {
+		t.Fatalf("write rec.log: %v", err)
+	}
+	alias := filepath.Join(dir, "alias.log")
+	if err := os.Symlink("rec.log", alias); err != nil {
+		t.Fatalf("create symlink alias: %v", err)
+	}
+	run := func(args ...string) (string, error) {
+		root := NewRoot()
+		var out strings.Builder
+		root.SetOut(&out)
+		root.SetErr(&strings.Builder{})
+		root.SetArgs(append([]string{"profile", "--table-bytes", "64KiB", "--entry-bytes", "16", "--coverage", "0.9"}, args...))
+		err := root.Execute()
+		return out.String(), err
+	}
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"out same as heat log", []string{"--heat-log", "rec.log", "--out", "rec.log"}},
+		{"csv same as heat log", []string{"--heat-log", "rec.log", "--csv", "rec.log"}},
+		{"relative out alias", []string{"--heat-log", "rec.log", "--out", "./rec.log"}},
+		{"symlink out alias", []string{"--heat-log", "rec.log", "--out", alias}},
+		{"out and csv same path", []string{"--heat-log", "rec.log", "--out", "same", "--csv", "same"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := run(tc.args...)
+			if err == nil {
+				t.Fatalf("profile %v succeeded; want an output-path collision error", tc.args)
+			}
+			if strings.Contains(out, "report written") || strings.Contains(out, "CSV written") {
+				t.Fatalf("rejected collision still reported a written artifact:\n%s", out)
+			}
+			got, err := os.ReadFile("rec.log")
+			if err != nil {
+				t.Fatalf("read rec.log: %v", err)
+			}
+			if string(got) != string(recorded) {
+				t.Fatalf("rec.log was modified: %d bytes now, want the original %d", len(got), len(recorded))
+			}
+			if _, err := os.Stat("same"); err == nil {
+				t.Fatal("rejected --out/--csv collision still created \"same\"")
+			}
+		})
+	}
+
+	// Distinct output paths keep working and leave the input untouched.
+	outPath := filepath.Join(dir, "distinct.report")
+	csvPath := filepath.Join(dir, "distinct.csv")
+	out, err := run("--heat-log", "rec.log", "--out", outPath, "--csv", csvPath)
+	if err != nil {
+		t.Fatalf("profile with distinct outputs: %v", err)
+	}
+	if !strings.Contains(out, "report written to") || !strings.Contains(out, "pareto CSV written to") {
+		t.Fatalf("distinct outputs did not report both artifacts:\n%s", out)
+	}
+	for _, p := range []string{outPath, csvPath} {
+		if fi, err := os.Stat(p); err != nil || fi.Size() == 0 {
+			t.Fatalf("expected non-empty output %s: %v", p, err)
+		}
+	}
+	got, _ := os.ReadFile("rec.log")
+	if string(got) != string(recorded) {
+		t.Fatal("successful profile run modified rec.log")
+	}
+}
+
+// TestBenchRejectsCSVOverwritingHeatLog is the bench twin: --csv truncated the
+// heat log it was sweeping.
+func TestBenchRejectsCSVOverwritingHeatLog(t *testing.T) {
+	fixture := demoFixturePath(t)
+	recorded, err := os.ReadFile(fixture)
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile("rec.log", recorded, 0o644); err != nil {
+		t.Fatalf("write rec.log: %v", err)
+	}
+	run := func(csv string) (string, error) {
+		root := NewRoot()
+		var out strings.Builder
+		root.SetOut(&out)
+		root.SetErr(&strings.Builder{})
+		root.SetArgs([]string{"bench", "--heat-log", "rec.log", "--csv", csv, "--table-bytes", "64KiB", "--entry-bytes", "16"})
+		err := root.Execute()
+		return out.String(), err
+	}
+	for _, csv := range []string{"rec.log", "./rec.log"} {
+		out, err := run(csv)
+		if err == nil {
+			t.Fatalf("bench --csv %s succeeded; want a collision error", csv)
+		}
+		if strings.Contains(out, "bench CSV written") {
+			t.Fatalf("rejected bench CSV collision still reported success:\n%s", out)
+		}
+		got, _ := os.ReadFile("rec.log")
+		if string(got) != string(recorded) {
+			t.Fatalf("bench --csv %s modified rec.log", csv)
+		}
+	}
+	// Distinct CSV path still works.
+	out, err := run("sweep.csv")
+	if err != nil {
+		t.Fatalf("bench with distinct --csv: %v", err)
+	}
+	if !strings.Contains(out, "bench CSV written to sweep.csv") {
+		t.Fatalf("bench did not report the CSV artifact:\n%s", out)
+	}
+	if got, _ := os.ReadFile("rec.log"); string(got) != string(recorded) {
+		t.Fatal("successful bench run modified rec.log")
+	}
+}
+
+// TestServeMapsReportedColdGeometry pins serve's mapped cold region to the
+// report it reads: serve used to map distinct_keys entries with a hardcoded
+// 8-byte stride, so the 64 KiB demo printed "cold tier: 64.0 KiB" but mapped
+// 3 entries x 8 bytes (24 bytes).
+func TestServeMapsReportedColdGeometry(t *testing.T) {
+	fixture := demoFixturePath(t)
+
+	t.Run("64KiB demo with 16-byte entries", func(t *testing.T) {
+		dir := t.TempDir()
+		reportPath := filepath.Join(dir, "demo.report")
+		root := NewRoot()
+		var out strings.Builder
+		root.SetOut(&out)
+		root.SetErr(&strings.Builder{})
+		root.SetArgs([]string{
+			"profile", "--heat-log", fixture, "--table-bytes", "64KiB",
+			"--entry-bytes", "16", "--coverage", "0.9", "--out", reportPath,
+		})
+		if err := root.Execute(); err != nil {
+			t.Fatalf("profile: %v", err)
+		}
+		data, err := os.ReadFile(reportPath)
+		if err != nil {
+			t.Fatalf("read report: %v", err)
+		}
+		for _, want := range []string{"entry_bytes=16", "cold_entries=4094", "cold_bytes=65504"} {
+			if !strings.Contains(string(data), want) {
+				t.Fatalf("report summary missing %q:\n%s", want, data)
+			}
+		}
+		t.Chdir(dir)
+		serve := NewRoot()
+		var served strings.Builder
+		serve.SetOut(&served)
+		serve.SetErr(&strings.Builder{})
+		serve.SetArgs([]string{"serve", "--hotset", reportPath})
+		if err := serve.Execute(); err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+		got := served.String()
+		for _, want := range []string{"cold tier: 64.0 KiB on SSD", "cold region mapped: 4094 entries x 16 bytes"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("serve output missing %q:\n%s", want, got)
+			}
+		}
+		fi, err := os.Stat(filepath.Join(dir, "engram-tier.cold.bin"))
+		if err != nil {
+			t.Fatalf("cold region file: %v", err)
+		}
+		if fi.Size() != 65504 {
+			t.Fatalf("cold region size = %d, want 65504 (= cold_bytes)", fi.Size())
+		}
+	})
+
+	t.Run("entry stride moves printed and mapped geometry together", func(t *testing.T) {
+		dir := t.TempDir()
+		reportPath := filepath.Join(dir, "demo4096.report")
+		root := NewRoot()
+		var out strings.Builder
+		root.SetOut(&out)
+		root.SetErr(&strings.Builder{})
+		root.SetArgs([]string{
+			"profile", "--heat-log", fixture, "--table-bytes", "64KiB",
+			"--entry-bytes", "4096", "--coverage", "0.9", "--out", reportPath,
+		})
+		if err := root.Execute(); err != nil {
+			t.Fatalf("profile: %v", err)
+		}
+		data, err := os.ReadFile(reportPath)
+		if err != nil {
+			t.Fatalf("read report: %v", err)
+		}
+		for _, want := range []string{"entry_bytes=4096", "cold_entries=14", "cold_bytes=57344"} {
+			if !strings.Contains(string(data), want) {
+				t.Fatalf("report summary missing %q:\n%s", want, data)
+			}
+		}
+		t.Chdir(dir)
+		serve := NewRoot()
+		var served strings.Builder
+		serve.SetOut(&served)
+		serve.SetErr(&strings.Builder{})
+		serve.SetArgs([]string{"serve", "--hotset", reportPath})
+		if err := serve.Execute(); err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+		got := served.String()
+		for _, want := range []string{"cold tier: 56.0 KiB on SSD", "cold region mapped: 14 entries x 4096 bytes"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("serve output missing %q:\n%s", want, got)
+			}
+		}
+		fi, err := os.Stat(filepath.Join(dir, "engram-tier.cold.bin"))
+		if err != nil {
+			t.Fatalf("cold region file: %v", err)
+		}
+		if fi.Size() != 57344 {
+			t.Fatalf("cold region size = %d, want 57344", fi.Size())
+		}
+	})
 }

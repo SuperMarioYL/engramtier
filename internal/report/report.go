@@ -28,13 +28,13 @@ var DefaultThresholds = []float64{0.01, 0.05, 0.10, 0.20, 0.50}
 // sparseMin the falsification gate (top sparseThreshold of keys must cover at
 // least sparseMin of lookups for the cold-tier thesis to hold).
 type Spec struct {
-	TableBytes      float64
-	EntryBytes     float64
-	Coverage        float64
-	Thresholds      []float64
-	SparsityThresh  float64 // key fraction whose coverage is tested
-	SparsityMin     float64 // min lookup fraction required to call sparse
-	SparsityThreshDesc string // human label, e.g. "top-10%"
+	TableBytes         float64
+	EntryBytes         float64
+	Coverage           float64
+	Thresholds         []float64
+	SparsityThresh     float64 // key fraction whose coverage is tested
+	SparsityMin        float64 // min lookup fraction required to call sparse
+	SparsityThreshDesc string  // human label, e.g. "top-10%"
 }
 
 // ProfileReport is the materialized report: a text block plus the structured
@@ -42,22 +42,26 @@ type Spec struct {
 // the summary machine-readable lets m2's serve consume m1's output without a
 // parser for free-form text.
 type ProfileReport struct {
-	Text     string
-	Summary  Summary
+	Text    string
+	Summary Summary
 }
 
 // Summary is the key result, in machine-readable form. serve loads a report's
-// Summary to know the hot set and how many bytes stay RAM-resident.
+// Summary to know the hot set and how many bytes stay RAM-resident. EntryBytes
+// and ColdEntries carry the cold-region geometry so serve maps the same region
+// the report advertised (cold_entries = cold_bytes / entry_bytes).
 type Summary struct {
-	TotalLookups  uint64
-	DistinctKeys  int
-	Coverage      float64
-	HotKeys       int
-	HotFraction   float64
-	HotBytes      float64
-	ColdBytes     float64
-	Sparse        bool
-	SparsityNote  string
+	TotalLookups uint64
+	DistinctKeys int
+	Coverage     float64
+	HotKeys      int
+	HotFraction  float64
+	HotBytes     float64
+	ColdBytes    float64
+	EntryBytes   float64
+	ColdEntries  int64
+	Sparse       bool
+	SparsityNote string
 }
 
 // Build renders a Spec over a HeatMap into a ProfileReport. It performs no I/O;
@@ -121,6 +125,11 @@ func Build(h heat.HeatMap, spec Spec) ProfileReport {
 	}
 	fmt.Fprintf(&b, "\nSparseness verdict: %s\n", verdict)
 
+	var coldEntries int64
+	if spec.EntryBytes > 0 {
+		coldEntries = int64(cold / spec.EntryBytes)
+	}
+
 	return ProfileReport{
 		Text: b.String(),
 		Summary: Summary{
@@ -131,6 +140,8 @@ func Build(h heat.HeatMap, spec Spec) ProfileReport {
 			HotFraction:  hotFrac,
 			HotBytes:     hotBytes,
 			ColdBytes:    cold,
+			EntryBytes:   spec.EntryBytes,
+			ColdEntries:  coldEntries,
 			Sparse:       sparse,
 			SparsityNote: verdict,
 		},
@@ -152,6 +163,8 @@ func Write(path string, r ProfileReport) error {
 	b.WriteString(fmt.Sprintf("hot_fraction=%s\n", strconv.FormatFloat(r.Summary.HotFraction, 'f', -1, 64)))
 	b.WriteString(fmt.Sprintf("hot_bytes=%s\n", strconv.FormatFloat(r.Summary.HotBytes, 'f', -1, 64)))
 	b.WriteString(fmt.Sprintf("cold_bytes=%s\n", strconv.FormatFloat(r.Summary.ColdBytes, 'f', -1, 64)))
+	b.WriteString(fmt.Sprintf("entry_bytes=%s\n", strconv.FormatFloat(r.Summary.EntryBytes, 'f', -1, 64)))
+	b.WriteString(fmt.Sprintf("cold_entries=%d\n", r.Summary.ColdEntries))
 	b.WriteString(fmt.Sprintf("sparse=%t\n", r.Summary.Sparse))
 	b.WriteString(fmt.Sprintf("sparsity_note=%s\n", r.Summary.SparsityNote))
 	return os.WriteFile(path, []byte(b.String()), 0o644)

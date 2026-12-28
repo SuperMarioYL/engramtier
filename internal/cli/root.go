@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -35,6 +36,12 @@ const DefaultVersion = "0.4.0"
 // and the file the mutual-exclusion error names. One constant so those cannot
 // drift apart.
 const defaultHeatLogPath = "engram-tier.heat.log"
+
+// simulatedLogMarker marks a heat log that writeSimulatedLog created. --simulate
+// may replace a file carrying this marker (a prior simulated log) but must
+// never truncate a recorded log — the shared default path is also the probe's
+// output file. Collector.LoadLog skips the marker as an ordinary comment.
+const simulatedLogMarker = "# engram-tier simulated log v1"
 
 // NewRoot builds the command tree. It is exported so cmd/engram-tier/main.go
 // can wire it to os.Args without duplicating the command definitions here.
@@ -85,14 +92,26 @@ against a vendored copy of that file). With --rebuild, runs
 scripts/build-llamacpp.sh to produce the instrumented binary. Idempotent: a
 tree already carrying the probe marker is left alone unless --force.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			alreadyApplied := false
 			if err := probe.Apply(llamacpp, force); err != nil {
 				if err == probe.ErrAlreadyApplied {
+					alreadyApplied = true
+				} else {
+					return err
+				}
+			}
+			if alreadyApplied {
+				if !rebuild {
 					fmt.Fprintln(cmd.OutOrStdout(), "probe already applied — nothing to do")
 					return nil
 				}
-				return err
+				// An explicit --rebuild must run even with the marker present: a
+				// previous --rebuild may have failed after writing the marker, and
+				// short-circuiting here would hide the failed build forever.
+				fmt.Fprintln(cmd.OutOrStdout(), "probe already applied — rebuilding")
+			} else {
+				fmt.Fprintln(cmd.OutOrStdout(), "probe applied to", llamacpp)
 			}
-			fmt.Fprintln(cmd.OutOrStdout(), "probe applied to", llamacpp)
 			if rebuild {
 				script := buildScript
 				if script == "" {
@@ -159,6 +178,9 @@ func newProfileCmd() *cobra.Command {
 			logPath := heatLog
 			if logPath == "" {
 				logPath = defaultHeatLogPath
+			}
+			if err := rejectOutputCollisions("profile", logPath, out, csvOut); err != nil {
+				return err
 			}
 
 			if simulate {
@@ -260,7 +282,7 @@ func newServeCmd() *cobra.Command {
 
 			// Compose the cold-tier components to prove they assemble; the live
 			// lookup-path wiring is the m2 milestone and is not yet built.
-			t, err := tier.NewMMapTier(coldFile, int64(sum.DistinctKeys), 8)
+			t, err := tier.NewMMapTier(coldFile, sum.ColdEntries, int64(sum.EntryBytes))
 			if err != nil {
 				return fmt.Errorf("serve: cold tier init failed: %w", err)
 			}
@@ -311,6 +333,9 @@ func newBenchCmd() *cobra.Command {
 			logPath := heatLog
 			if logPath == "" {
 				logPath = defaultHeatLogPath
+			}
+			if err := rejectOutputCollisions("bench", logPath, "", csvOut); err != nil {
+				return err
 			}
 			if simulate {
 				if err := writeSimulatedLog(logPath, simDistinct, simAlpha); err != nil {
@@ -394,6 +419,14 @@ func runInstrumented(bin, model, promptFile string, tokens int, logPath string, 
 	if _, err := os.Stat(model); err != nil {
 		return fmt.Errorf("model not found: %w", err)
 	}
+	// Every real session starts from a fresh heat log: the probe appends to
+	// $ENGRAM_TIER_HEAT_LOG, so a stale log from an earlier run would silently
+	// merge into this session's report. A header-only file keeps the log valid
+	// when the binary exits 0 without writing, so the caller's col.Total()==0
+	// guard fails the run instead of reporting stale totals.
+	if err := resetHeatLog(logPath); err != nil {
+		return err
+	}
 	args := llamaCliArgs(model, promptFile, tokens)
 	cmd := exec.Command(bin, args...)
 	cmd.Env = append(os.Environ(), "ENGRAM_TIER_PROFILE=1", "ENGRAM_TIER_HEAT_LOG="+logPath)
@@ -405,17 +438,52 @@ func runInstrumented(bin, model, promptFile string, tokens int, logPath string, 
 	return cmd.Run()
 }
 
+// resetHeatLog replaces path with a header-only heat log so a new session
+// starts from an empty collected stream.
+func resetHeatLog(path string) error {
+	if err := os.WriteFile(path, []byte(heat.HeatLogHeader+"\n"), 0o644); err != nil {
+		return fmt.Errorf("reset heat log %s: %w", path, err)
+	}
+	return nil
+}
+
+// isSimulatedLog reports whether path is a log writeSimulatedLog created, i.e.
+// carries the simulated-log marker comment. It stops at the first lookup line
+// so a recorded log that happens to mention the marker text later is not
+// mistaken for synthetic data.
+func isSimulatedLog(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == simulatedLogMarker {
+			return true
+		}
+		if line != "" && !strings.HasPrefix(line, "#") {
+			return false
+		}
+	}
+	return false
+}
+
 // writeSimulatedLog synthesizes a heat log whose lookup counts follow a Zipf
 // distribution parameterized by alpha. Higher alpha concentrates lookups on a
 // few keys (sparser); alpha=1 is near-uniform. The log carries the heat header
 // and one key per line, matching what the patched probe emits.
 func writeSimulatedLog(path string, distinct int, alpha float64) error {
+	// Never truncate a recorded heat log: only a file this command created
+	// (marked with simulatedLogMarker) or an empty/absent path may be replaced.
+	if info, err := os.Stat(path); err == nil && info.Size() > 0 && !isSimulatedLog(path) {
+		return fmt.Errorf("refusing to overwrite %s: it holds a recorded heat log, not a simulated one; move or remove it to preserve the recording before using --simulate", path)
+	}
 	f, err := os.Create(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if _, err := f.WriteString(heat.HeatLogHeader + "\n"); err != nil {
+	if _, err := f.WriteString(heat.HeatLogHeader + "\n" + simulatedLogMarker + "\n"); err != nil {
 		return err
 	}
 	// Zipf over ranks 1..distinct: p(k) ~ 1/k^alpha, normalized. A small key
@@ -514,6 +582,85 @@ func validateCoverage(coverage float64) error {
 	return nil
 }
 
+// resolvePath returns a canonical absolute path for p: it resolves symlinks
+// when the path exists, and resolves the parent directory when the final
+// component does not exist yet, so relative and symlinked aliases of one
+// target compare equal.
+func resolvePath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	if r, err := filepath.EvalSymlinks(abs); err == nil {
+		return r, nil
+	}
+	dir, base := filepath.Dir(abs), filepath.Base(abs)
+	if r, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Join(r, base), nil
+	}
+	return abs, nil
+}
+
+// pathsCollide reports whether a and b name the same file, following symlinks
+// and hard links via os.SameFile when both exist and falling back to the
+// canonical path for not-yet-created outputs.
+func pathsCollide(a, b string) (bool, error) {
+	if a == "" || b == "" {
+		return false, nil
+	}
+	if fiA, errA := os.Stat(a); errA == nil {
+		if fiB, errB := os.Stat(b); errB == nil && os.SameFile(fiA, fiB) {
+			return true, nil
+		}
+	}
+	ra, err := resolvePath(a)
+	if err != nil {
+		return false, err
+	}
+	rb, err := resolvePath(b)
+	if err != nil {
+		return false, err
+	}
+	return ra == rb, nil
+}
+
+// rejectOutputCollisions refuses output paths that alias the input heat log or
+// each other. report.Write and the CSV writers truncate their targets, while
+// LoadLog opens the heat log read-only, so an --out/--csv path resolving to the
+// recorded log silently destroys it (and --out/--csv pointing at each other
+// silently leaves only one artifact).
+func rejectOutputCollisions(command, heatLogPath, out, csvOut string) error {
+	outputs := []struct{ flag, path string }{
+		{"--out", out},
+		{"--csv", csvOut},
+	}
+	for i, o := range outputs {
+		if o.path == "" {
+			continue
+		}
+		same, err := pathsCollide(heatLogPath, o.path)
+		if err != nil {
+			return fmt.Errorf("%s: resolve %s path: %w", command, o.flag, err)
+		}
+		if same {
+			return fmt.Errorf("%s: %s %q resolves to the same file as the heat log %q; writing it would overwrite the recorded log — choose a distinct output path", command, o.flag, o.path, heatLogPath)
+		}
+		for _, other := range outputs[:i] {
+			if other.path == "" {
+				continue
+			}
+			same, err := pathsCollide(other.path, o.path)
+			if err != nil {
+				return fmt.Errorf("%s: resolve %s path: %w", command, other.flag, err)
+			}
+			if same {
+				return fmt.Errorf("%s: %s %q and %s %q resolve to the same file; choose distinct output paths", command, other.flag, other.path, o.flag, o.path)
+			}
+		}
+	}
+	return nil
+}
+
 // summaryPair is the subset of the machine-readable report block serve reads.
 // Kept here rather than in the report package because the wire format is a CLI
 // concern (the report writes it; only the CLI parses it back).
@@ -525,6 +672,8 @@ type summaryPair struct {
 	HotFraction  float64
 	HotBytes     float64
 	ColdBytes    float64
+	EntryBytes   float64
+	ColdEntries  int64
 	Sparse       bool
 	SparsityNote string
 }
@@ -570,6 +719,10 @@ func readSummary(path string) (summaryPair, error) {
 			s.HotBytes, _ = strconv.ParseFloat(v, 64)
 		case "cold_bytes":
 			s.ColdBytes, _ = strconv.ParseFloat(v, 64)
+		case "entry_bytes":
+			s.EntryBytes, _ = strconv.ParseFloat(v, 64)
+		case "cold_entries":
+			s.ColdEntries, _ = strconv.ParseInt(v, 10, 64)
 		case "sparse":
 			s.Sparse = v == "true"
 		case "sparsity_note":
