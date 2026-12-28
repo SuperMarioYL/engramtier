@@ -54,7 +54,9 @@ func Applied(llamacppRoot string) bool {
 // Apply writes the vendored patch to a temp file and runs `git apply` against
 // the llama.cpp checkout at llamacppRoot. It refuses to re-apply a tree that
 // already carries the marker. On success it writes the marker so subsequent
-// runs short-circuit. Use force to re-apply (drops the marker first).
+// runs short-circuit. Use force to re-apply; the marker is only written after
+// the patch applies, so a failed apply leaves the tree's existing state — and
+// its marker — intact.
 func Apply(llamacppRoot string, force bool) error {
 	if llamacppRoot == "" {
 		return errors.New("probe: llama.cpp root path is required")
@@ -64,11 +66,8 @@ func Apply(llamacppRoot string, force bool) error {
 	}
 
 	marker := filepath.Join(llamacppRoot, markerPath)
-	if Applied(llamacppRoot) {
-		if !force {
-			return ErrAlreadyApplied
-		}
-		_ = os.Remove(marker)
+	if Applied(llamacppRoot) && !force {
+		return ErrAlreadyApplied
 	}
 
 	patch, err := ReadPatch()

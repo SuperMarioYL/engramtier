@@ -206,3 +206,42 @@ int main() { engram::probe_emit(nullptr); return 0; }
 		t.Fatalf("probe block extracted from the vendored patch does not compile: %v\n%s\n--- TU ---\n%s", err, out, tu)
 	}
 }
+
+// TestApplyForceKeepsMarkerOnFailedApply guards the --force failure path: a
+// forced re-apply against a marked tree whose git apply fails must leave
+// engram-tier.probe.applied present (with its original content), so the tree
+// still reports as patched and a subsequent --rebuild can run. Dropping the
+// marker before running git apply erased that state and made recovery
+// impossible.
+func TestApplyForceKeepsMarkerOnFailedApply(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		if _, err := exec.LookPath("patch"); err != nil {
+			t.Skip("neither git nor patch available")
+		}
+	}
+	dir := t.TempDir()
+	const markerText = "engram-tier probe applied\n"
+	marker := filepath.Join(dir, markerPath)
+	if err := os.WriteFile(marker, []byte(markerText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The patch's target exists but does not match the vendored diff, so the
+	// apply must fail regardless of whether git apply or patch(1) is used.
+	if err := os.MkdirAll(filepath.Join(dir, "common"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "common", "ngram-cache.cpp"), []byte("// unrelated content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Apply(dir, true); err == nil {
+		t.Fatal("Apply(force) succeeded on a tree the patch cannot apply to; want an error")
+	}
+	got, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("failed forced apply removed %s: %v", markerPath, err)
+	}
+	if string(got) != markerText {
+		t.Fatalf("marker content changed: got %q, want %q", got, markerText)
+	}
+}
