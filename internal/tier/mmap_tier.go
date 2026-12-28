@@ -22,9 +22,9 @@ type MMapTier struct {
 	entryBytes int64
 	count      int64 // number of entries the file holds
 
-	mu    sync.RWMutex
-	data  []byte
-	file  *os.File
+	mu     sync.RWMutex
+	data   []byte
+	file   *os.File
 	closed bool
 }
 
@@ -146,7 +146,7 @@ func (t *MMapTier) Close() error {
 // is ever called; a cold key checks the LRU, then pages from the mmap. It is
 // the unit the serve command composes with the hot set in m2.
 type TieredLookup struct {
-	Cold *MMapTier
+	Cold  *MMapTier
 	Cache *LRUCache
 }
 

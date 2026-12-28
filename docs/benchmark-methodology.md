@@ -41,6 +41,12 @@ heat-map semantics in the C++ probe. When `ENGRAM_TIER_PROFILE` is unset the
 probe compiles to a single branch never taken, so the same binary serves both
 profile and serve modes with zero overhead in serve.
 
+A direct-collection `profile` run resets the target heat log to a header-only
+file before launching the instrumented binary, so lookups from earlier
+sessions never merge into the report. `--simulate` writes a synthetic log
+marked `# engram-tier simulated log v1` and refuses to replace a recorded log
+at the default path.
+
 ### Heat log format
 
 ```
@@ -65,7 +71,9 @@ From the `HeatMap`, `internal/heat/pareto.go` derives:
   this sampled at 1/5/10/20/50% key fractions.
 - **Working set at coverage C**: the smallest set of hottest keys whose
   cumulative lookups reach C of all lookups. Its byte size is
-  `keyCount × entryBytes`. The default coverage is 95%.
+  `keyCount × entryBytes`. The default coverage is 95%. The required lookup
+  target is rounded up, so a set labelled `@ C%` covers at least C% of
+  lookups.
 - **Cold region**: `tableBytes − workingSetBytes`, the bytes offloadable to
   SSD. For Qwen3.8 the table is ~24 GiB; the per-entry stride defaults to a
   1024-dim float32 embedding (4096 bytes) and is configurable via
@@ -127,6 +135,10 @@ ENGRAM_TIER_PROFILE=1 ENGRAM_TIER_HEAT_LOG=q.heat.log \
   ~/src/llama.cpp/build-engram-tier/bin/llama-speculative -m qwen3.8-q4.gguf -n 512
 engram-tier profile --heat-log q.heat.log --table-bytes 24GiB --out profile.report
 ```
+
+The machine-readable summary written by `profile --out` includes `entry_bytes`
+and `cold_entries`, so `engram-tier serve --hotset profile.report` maps the
+same cold-region geometry it prints.
 
 ### Throughput sweep (m3)
 

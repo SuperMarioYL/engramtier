@@ -142,7 +142,7 @@ func (h HeatMap) WorkingSet(coverage, entryBytes float64) (keyCount int, keyFrac
 			break
 		}
 	}
-	// coverage rounded down to a lookup boundary: if target was 0, take 1 key.
+	// coverage is rounded up to a lookup boundary: if target was 0, take 1 key.
 	if keyCount == 0 {
 		keyCount = len(s.Counts)
 	}

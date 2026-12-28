@@ -6,6 +6,65 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-28
+
+### Fixed
+
+- **`--simulate` refuses to replace a recorded heat log at the default path.**
+  v0.4.0 guarded an explicit `--heat-log` but `profile --simulate` still
+  truncated `./engram-tier.heat.log` — the probe's default output file —
+  turning a recorded session into 5000 synthetic lookups and exit 0. Simulated
+  logs now carry a `# engram-tier simulated log v1` marker comment; `--simulate`
+  may replace only a file carrying that marker and otherwise fails with an
+  actionable error naming the path. Repeated simulated runs and the explicit
+  `--simulate --heat-log` refusal are unchanged.
+- **A real-session `profile` starts from a fresh heat log.** Stale lookups (for
+  example from an earlier `--simulate` run) and repeated sessions were appended
+  to and merged into one report, so the totals did not describe the session
+  just measured; a no-op binary could exit 0 with a confident report built
+  entirely from the old file. Direct collection now resets the target log to a
+  header-only file before launching the instrumented binary, and
+  `heat.Collector.LoadLog` rejects a second heat-log header after any lookup
+  line.
+- **`patch-llamacpp --rebuild` runs even when the probe marker is present.**
+  A failed first rebuild wrote the marker and exited non-zero, after which the
+  identical retry printed "probe already applied — nothing to do", exited 0
+  and never invoked the build script or produced the binary. An explicit
+  `--rebuild` now falls through to the build step; without `--rebuild` the
+  marked tree is still left alone. A failed `--force` apply also keeps the
+  marker so a later `--rebuild` can still run.
+- **`profile` and `bench` reject output paths that alias the heat log or each
+  other.** `profile --heat-log rec.log --out rec.log` (and `--csv rec.log`,
+  `bench --csv rec.log`, or `--out same --csv same`) exited 0 and truncated the
+  recorded lookups or silently dropped one artifact. Paths are canonicalized
+  (absolute, symlink-resolved, `os.SameFile`) and collisions are rejected
+  before any read or write.
+- **The working set labelled `@ N% coverage` now covers at least N%.**
+  `WorkingSet` and `HotSet` truncated `coverage × total lookups`, so the
+  shipped ten-lookup demo at the default 95% coverage selected two keys
+  covering only 90% while its own Pareto row showed 90.0%. Both now share one
+  ceiling helper (with a small epsilon and clamping to the total), so the
+  default profile selects three keys / 48 B and `--coverage 0.9` still selects
+  the two keys covering 90.0%.
+- **`serve` maps the cold-region geometry the report advertises.** The report
+  summary carries no entry stride or cold-entry count, so `serve` always mapped
+  `distinct_keys × 8` bytes — a 3,200-byte file for a 24 GiB cold tier and a
+  24-byte file for the 64 KiB demo — regardless of `--entry-bytes`. `report`
+  now writes `entry_bytes` and `cold_entries` alongside `cold_bytes`, and
+  `serve` opens the mmap'd cold region with that stride and count, so the
+  mapped file, the "cold region mapped" line and the printed cold-tier size
+  describe the same region.
+
+### Changed
+
+- **`patch-llamacpp --help` describes the `--rebuild` behavior on a marked
+  tree.** The long help now says an explicit `--rebuild` still builds when the
+  probe marker is present, instead of implying a marked tree is always left
+  alone.
+- Version surfaces (VERSION, `cli.DefaultVersion`, `web/site.json`,
+  `docs/demo-results.json`, README pair, this changelog) bumped to 0.5.0 in
+  lockstep.
+
 ## [0.4.0] — 2026-11-25
 
 ### Fixed
@@ -119,7 +178,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - llama.cpp instrumentation patch command (`engram-tier patch-llamacpp`),
   benchmark methodology doc, and the product site.
 
-[Unreleased]: https://github.com/SuperMarioYL/engramtier/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/SuperMarioYL/engramtier/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/SuperMarioYL/engramtier/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/SuperMarioYL/engramtier/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/SuperMarioYL/engramtier/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/SuperMarioYL/engramtier/releases/tag/v0.2.0

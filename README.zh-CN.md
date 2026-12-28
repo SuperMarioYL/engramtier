@@ -64,7 +64,7 @@ bash docs/demo.sh
 ./engram-tier bench --heat-log examples/presentation.heat.log --table-bytes 64KiB --entry-bytes 16 --csv sweep.csv
 ```
 
-日志以 `# engram-tier heat-log v1` 开头，每行一个由冒号分隔的 2–3 个 token ID。重复行表示重复查询。`--simulate` 可另行创建合成 Zipf 日志；真实日志不需要该标志。
+日志以 `# engram-tier heat-log v1` 开头，每行一个由冒号分隔的 2–3 个 token ID。重复行表示重复查询。`--simulate` 写入带标记的合成 Zipf 日志，并拒绝覆盖已有的记录日志；真实日志不需要该标志。
 
 ## 能力与集成
 
@@ -74,7 +74,7 @@ bash docs/demo.sh
 | Profile | 文本摘要与 Pareto CSV |
 | Bench | 默认延迟参数下的模拟表/CSV |
 | llama.cpp probe | 提供补丁和应用/重构建命令；已对 llama.cpp master 96ffdc41（2026-09-14）验证，见 `internal/probe/testdata/` |
-| Serve | mmap/LRU 组装预览，实时 wiring 未完成 |
+| Serve | mmap/LRU 组装预览，按报告中的冷区几何映射；实时 wiring 未完成 |
 | MCP | 命令只输出路线图提示 |
 
 <picture>
@@ -94,13 +94,13 @@ bash docs/demo.sh
 | --simulate-distinct | 200000 |
 | --simulate-alpha | 1.2 |
 
-直接采集要求同时提供 --llamacpp-bin 与 --model，且二进制确实带有插桩；只给 --model 不会运行。内置补丁作用于 common/ngram-cache.cpp，已对 llama.cpp master 96ffdc41ceb055e1c2d3d96667ae6d9f0ccb710b 验证；其他版本可能无法应用。
+直接采集要求同时提供 --llamacpp-bin 与 --model，且二进制确实带有插桩；只给 --model 不会运行。每次真实采集都会从只含表头的新日志开始，旧会话的查询不会混入本次报告。`serve` 按报告摘要中的 `entry_bytes` 与 `cold_entries` 映射冷区，旧报告需用 `profile --out` 重新生成。内置补丁作用于 common/ngram-cache.cpp，已对 llama.cpp master 96ffdc41ceb055e1c2d3d96667ae6d9f0ccb710b 验证；其他版本可能无法应用。
 
 bench 的 100 ns 热查询、50000 ns 冷查询、每 token 1 次查询及 25000000 ns 基础解码时间来自代码默认值，不是本机测得。CLI 当前没有这些延迟参数的独立 flags；改变模拟模型需使用 Go API/源码。详见 internal/bench/harness.go。不要把模拟 t/s 当实测发布。
 
 ## 运行记录
 
-v0.4.0 对构造日志的实际 profile 输出。表尺寸和条目大小是输入假设，不是模型结构或硬件测量；没有执行 SSD offload。
+v0.5.0 对构造日志的实际 profile 输出。表尺寸和条目大小是输入假设，不是模型结构或硬件测量；没有执行 SSD offload。
 
 [输入、命令和完整输出](docs/demo-results.json)
 

@@ -64,7 +64,7 @@ The supplied log contains ten lookups with key counts of six, three and one. Wit
 ./engram-tier bench --heat-log examples/presentation.heat.log --table-bytes 64KiB --entry-bytes 16 --csv sweep.csv
 ```
 
-Logs start with `# engram-tier heat-log v1`, followed by one colon-separated key of two or three token IDs per line. Repeated lines count repeated lookups. --simulate can generate a separate synthetic Zipf log; it is unnecessary for recorded logs.
+Logs start with `# engram-tier heat-log v1`, followed by one colon-separated key of two or three token IDs per line. Repeated lines count repeated lookups. --simulate writes a marked synthetic Zipf log and refuses to replace a recorded log; it is unnecessary for recorded logs.
 
 ## Capabilities and integrations
 
@@ -74,7 +74,7 @@ Logs start with `# engram-tier heat-log v1`, followed by one colon-separated key
 | Profile | Text summary and Pareto CSV |
 | Bench | Simulated table/CSV using default latency inputs |
 | llama.cpp probe | Patch and application/rebuild commands; verified against llama.cpp master 96ffdc41 (2026-09-14), see `internal/probe/testdata/` |
-| Serve | mmap/LRU composition preview; live wiring incomplete |
+| Serve | mmap/LRU composition preview mapped to the report's cold-region geometry; live wiring incomplete |
 | MCP | Command prints a roadmap notice only |
 
 <picture>
@@ -94,13 +94,13 @@ Logs start with `# engram-tier heat-log v1`, followed by one colon-separated key
 | --simulate-distinct | 200000 |
 | --simulate-alpha | 1.2 |
 
-Direct collection requires both --llamacpp-bin and --model, and an instrumented binary. --model alone does not run a session. The vendored probe patch targets common/ngram-cache.cpp and is verified against llama.cpp master 96ffdc41ceb055e1c2d3d96667ae6d9f0ccb710b; other revisions may not accept it.
+Direct collection requires both --llamacpp-bin and --model, and an instrumented binary. --model alone does not run a session. Each real-session run starts from a fresh header-only heat log, so lookups from earlier sessions are not merged into the report. `serve` maps the cold region with the `entry_bytes` and `cold_entries` values in the report summary, so regenerate an older report with `profile --out`. The vendored probe patch targets common/ngram-cache.cpp and is verified against llama.cpp master 96ffdc41ceb055e1c2d3d96667ae6d9f0ccb710b; other revisions may not accept it.
 
 bench uses code defaults of 100 ns hot lookup, 50000 ns cold lookup, one lookup per token and 25000000 ns base decode time. These are not measurements on this machine. The CLI does not expose separate latency flags; changing the model requires the Go API/source. See internal/bench/harness.go. Do not publish simulated t/s as a measured result.
 
 ## Recorded demo
 
-Actual v0.4.0 profile output for a constructed log. Table and entry sizes are input assumptions, not model or hardware measurements. No SSD offload was executed.
+Actual v0.5.0 profile output for a constructed log. Table and entry sizes are input assumptions, not model or hardware measurements. No SSD offload was executed.
 
 [Inputs, commands and complete output](docs/demo-results.json)
 

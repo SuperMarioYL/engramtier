@@ -29,7 +29,7 @@ import (
 // cmd/engram-tier/main.go overrides it at link time for release builds
 // (-ldflags "-X main.Version=..."), and TestVersionLockstep keeps it in
 // step with VERSION, web/site.json, and docs/demo-results.json.
-const DefaultVersion = "0.4.0"
+const DefaultVersion = "0.5.0"
 
 // defaultHeatLogPath is where a run without --heat-log writes (and reads) its
 // heat log: the probe's default output file, profile/bench's --simulate target,
@@ -89,8 +89,9 @@ sites in common/ngram-cache.cpp, gated by ENGRAM_TIER_PROFILE=1. Verified
 against llama.cpp master 96ffdc41ceb055e1c2d3d96667ae6d9f0ccb710b; newer or
 older trees may not accept the patch (go test ./internal/probe/ checks it
 against a vendored copy of that file). With --rebuild, runs
-scripts/build-llamacpp.sh to produce the instrumented binary. Idempotent: a
-tree already carrying the probe marker is left alone unless --force.`,
+scripts/build-llamacpp.sh to produce the instrumented binary; an explicit
+--rebuild still runs the build when the probe marker is already present. A
+tree already carrying the probe marker is otherwise left alone unless --force.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			alreadyApplied := false
 			if err := probe.Apply(llamacpp, force); err != nil {
