@@ -140,8 +140,8 @@
           "en": "Connect existing workflows"
         },
         "body": {
-          "zh": "EngramTier 汇总 n-gram 查询日志，输出访问热度、Pareto 曲线和给定覆盖目标下的工作集大小，帮助检查冷热分层是否值得继续实验。",
-          "en": "EngramTier aggregates n-gram lookup logs into access heat, Pareto curves and working-set sizes at a chosen coverage target, helping you assess whether tiering merits further experiments."
+          "zh": "热日志可以来自 llama.cpp probe 的采集，也可以直接读取以 # engram-tier heat-log v1 开头的文件，每行一个冒号分隔的 2 到 3 个 token key。bench 用同一份计数扫描覆盖目标；profile 和 bench 都拒绝让输出路径与日志重合。",
+          "en": "Heat logs can come from the llama.cpp probe or from any file headed # engram-tier heat-log v1, one colon-separated 2–3 token key per line. bench sweeps coverage from the same counts; profile and bench both reject output paths that alias the heat log."
         },
         "image": {
           "light": "/assets/presentation/integrations-light.svg",
@@ -160,12 +160,22 @@
     "details": [
       {
         "title": {
+          "zh": "日志与模拟",
+          "en": "Logs and simulation"
+        },
+        "body": {
+          "zh": "每次真实会话采集都会从只含表头的新日志开始，旧会话不会混入本次报告。--simulate 写入带标记的合成 Zipf 日志，并拒绝覆盖已有记录日志；bench 的延迟参数来自代码默认值，不是本机测量，改变模拟模型需要修改 Go 源码。",
+          "en": "Each real-session collection starts from a header-only heat log, so earlier sessions are not merged into the current report. --simulate writes a marked synthetic Zipf log and refuses to replace a recorded one; bench latency inputs are code defaults rather than measurements on this machine, and changing them requires the Go source."
+        }
+      },
+      {
+        "title": {
           "zh": "配置与边界",
           "en": "Configuration and limits"
         },
         "body": {
-          "zh": "serve 尚未接入实时模型查询，不能据该预览声称已节省模型内存或实现 SSD offload。",
-          "en": "serve is not wired into live model lookups; its preview does not establish model memory savings or SSD offload."
+          "zh": "profile 默认假设 24 GiB 表、4096 字节条目和 95% 覆盖目标；示例显式传入 64 KiB 表和 16 字节条目。工作集按覆盖目标向上取整，标为 @ N% 的结果至少覆盖 N%。serve 按报告摘要里的 entry_bytes 与 cold_entries 映射冷区，旧报告需先用 profile --out 重新生成；它尚未接入实时模型查询，不能据预览声称已节省模型内存或实现 SSD offload。",
+          "en": "profile defaults assume a 24 GiB table, 4096-byte entries and a 95% coverage goal; the example passes a 64 KiB table and 16-byte entries explicitly. The working set rounds coverage up, so a result labelled @ N% covers at least N%. serve maps the cold region using entry_bytes and cold_entries from the report summary, so regenerate older reports with profile --out; it is not wired into live model lookups, and its preview does not establish model memory savings or SSD offload."
         }
       }
     ]
